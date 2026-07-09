@@ -1,5 +1,6 @@
 //ADAPTIVE LINE FOLLOWER BY vilas 
 #include <Arduino.h>
+#include "PIDController.h"
 
 // motor pins
 #define in1 A1
@@ -24,6 +25,20 @@
 //variables
 volatile long countLeft = 0;
 volatile long countRight = 0;
+
+// PID gains for the encoder-based straight-line motor balance loop
+// (see README "Control Strategy Overview" -> PID Motor Balancing).
+const float PID_KP = 1.5f;
+const float PID_KI = 0.0f;
+const float PID_KD = 0.0f;
+const float PID_INTEGRAL_MIN = -200.0f;
+const float PID_INTEGRAL_MAX = 200.0f;
+
+// Reusable, hardware-agnostic PID controller (lib/PIDController). It
+// balances left/right encoder counts so straight-line runs don't drift.
+PIDController straightPid(PID_KP, PID_KI, PID_KD, PID_INTEGRAL_MIN, PID_INTEGRAL_MAX);
+
+unsigned long prevPidTime = 0;
 
 void forward(int rightSpeed, int leftSpeed){
   rightSpeed = constrain(rightSpeed, -255, 255);
@@ -58,6 +73,32 @@ void counterRight(){
   else countRight++;
 }
 
+// Drives both motors forward at baseSpeed, correcting for left/right
+// encoder drift via the PIDController so straight runs stay balanced.
+void balancedForward(int baseSpeed){
+  unsigned long now = millis();
+  float dt = (now - prevPidTime) * 0.001f;
+  prevPidTime = now;
+  if (dt <= 0.0f) dt = 0.001f; // guard against a zero/negative first dt
+
+  noInterrupts();
+  long lCount = countLeft;
+  long rCount = countRight;
+  countLeft = 0;
+  countRight = 0;
+  interrupts();
+
+  float countDelta = (float)(lCount - rCount);
+  // error == countDelta (setpoint - measured with measured pinned to 0),
+  // matching the encoder-balance PID previously tuned in
+  // test/pid_straight_line.cpp.
+  float correction = straightPid.compute(countDelta, 0.0f, dt);
+
+  int leftSpeed = baseSpeed - (int)correction;
+  int rightSpeed = baseSpeed + (int)correction;
+  forward(rightSpeed, leftSpeed);
+}
+
 void setup() {
   pinMode(in1, OUTPUT);
   pinMode(in2, OUTPUT);
@@ -75,7 +116,12 @@ void setup() {
   pinMode(leftIR, INPUT);
   pinMode(rightIR, INPUT);
 
+  attachInterrupt(digitalPinToInterrupt(leftc1), counterLeft, RISING);
+  attachInterrupt(digitalPinToInterrupt(rightc1), counterRight, RISING);
+
   Serial.begin(9600);
+  prevPidTime = millis();
+  straightPid.reset();
 }
 
 int s0 = analogRead(centerIR);
@@ -97,14 +143,14 @@ void loop() {
   s2 = digitalRead(rightIR);
   s0 = digitalRead(centerIR);
     if (s1 && s0){
-    forward(speed, speed);
+    balancedForward(speed);
     delay(80);
     if (prev == 0) forward(turnspeed, -turnspeed);
     else forward(turnspeed, 0);
     delay(150);
     prev = -1;
   } else if(s2 && s0){
-    forward(speed, speed);
+    balancedForward(speed);
     delay(80);
     if (prev == 0) forward(-turnspeed, turnspeed);
     else forward(0, turnspeed);
@@ -117,7 +163,7 @@ void loop() {
     forward(0, speed + turndelta);
     prev = 2;
   } else if(s0){
-    forward(speed, speed);
+    balancedForward(speed);
     prev = 0;
   } else{
     if (prev == -2 || prev == -1){
